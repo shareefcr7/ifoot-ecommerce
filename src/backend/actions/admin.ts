@@ -4,9 +4,8 @@ import { refresh, updateTag } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { createSession, destroySession, requireAdmin, verifyPassword } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { isDuplicateKey, mongo, newId, OrderStatus } from "@/backend/db/mongo";
 import { uploadImage } from "@/backend/storage/upload";
-import { OrderStatus } from "@/generated/prisma/enums";
 
 export type FormState = { error?: string; ok?: string } | undefined;
 
@@ -18,7 +17,6 @@ const slugify = (s: string) =>
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-|-$/g, "");
 const firstIssue = (e: z.ZodError) => e.issues[0]?.message ?? "Invalid input";
-const isUniqueError = (e: unknown) => (e as { code?: string })?.code === "P2002";
 
 // ---------- Auth ----------
 
@@ -31,14 +29,14 @@ export async function login(_: FormState, form: FormData): Promise<FormState> {
   const f = failures.get(email);
   if (f && f.count >= 5 && Date.now() < f.until) return { error: "Too many attempts. Try again in 15 minutes." };
 
-  const admin = email ? await db.admin.findUnique({ where: { email } }) : null;
+  const admin = email ? await (await mongo()).admins.findOne({ email }) : null;
   if (!admin || !(await verifyPassword(password, admin.passwordHash))) {
     const count = (f && Date.now() < f.until ? f.count : 0) + 1;
     failures.set(email, { count, until: Date.now() + 15 * 60_000 });
     return { error: "Incorrect email or password" };
   }
   failures.delete(email);
-  await createSession(admin.id);
+  await createSession(admin._id);
   redirect("/admin");
 }
 
@@ -99,9 +97,7 @@ export async function saveProduct(_: FormState, form: FormData): Promise<FormSta
   // "In stock" off = sold out; on requires a pair count
   if (!form.has("inStock")) parsed.data.stock = 0;
   else if (parsed.data.stock === 0) return { error: "Enter the stock count, or untick In stock" };
-  const collections = [...new Set(form.getAll("collections").map(String))]
-    .filter((c) => c && c !== parsed.data.categoryId)
-    .map((cid) => ({ id: cid }));
+  const collections = [...new Set(form.getAll("collections").map(String))].filter((c) => c && c !== parsed.data.categoryId);
 
   let images = form.getAll("images").map(String).filter(Boolean);
   try {
@@ -112,12 +108,14 @@ export async function saveProduct(_: FormState, form: FormData): Promise<FormSta
   }
   if (!images.length) return { error: "Add at least one product image" };
 
-  const data = { ...parsed.data, images, sample: false };
+  const c = await mongo();
+  if (!(await c.categories.countDocuments({ _id: parsed.data.categoryId }))) return { error: "Choose a category" };
+  const data = { ...parsed.data, images, sample: false, collectionIds: collections, updatedAt: new Date() };
   try {
-    if (id) await db.product.update({ where: { id }, data: { ...data, collections: { set: collections } } });
-    else await db.product.create({ data: { ...data, collections: { connect: collections } } });
+    if (id) await c.products.updateOne({ _id: id }, { $set: data });
+    else await c.products.insertOne({ _id: newId(), ...data, createdAt: data.updatedAt });
   } catch (e) {
-    if (isUniqueError(e)) return { error: "Another product already uses this SKU or URL slug" };
+    if (isDuplicateKey(e)) return { error: "Another product already uses this SKU or URL slug" };
     throw e;
   }
   updateTag("catalog");
@@ -137,14 +135,18 @@ export async function quickUpdateProduct(form: FormData) {
   if (!p.success) return;
   const { id, ...data } = p.data;
   if (data.compareAtPrice && data.compareAtPrice <= data.price) data.compareAtPrice = null;
-  await db.product.update({ where: { id }, data });
+  await (await mongo()).products.updateOne({ _id: id }, { $set: { ...data, updatedAt: new Date() } });
   updateTag("catalog");
   refresh();
 }
 
 export async function deleteProduct(form: FormData) {
   await requireAdmin();
-  await db.product.delete({ where: { id: str(form, "id") } }); // order history keeps its snapshot
+  const id = str(form, "id");
+  const c = await mongo();
+  await c.products.deleteOne({ _id: id });
+  // order history keeps its snapshot; only the link to the product goes
+  await c.orders.updateMany({ "items.productId": id }, { $set: { "items.$[i].productId": null } }, { arrayFilters: [{ "i.productId": id }] });
   updateTag("catalog");
   refresh();
 }
@@ -181,10 +183,11 @@ export async function saveCategory(_: FormState, form: FormData): Promise<FormSt
     }
   }
   try {
-    if (id) await db.category.update({ where: { id }, data: { ...parsed.data, image } });
-    else await db.category.create({ data: { ...parsed.data, image } });
+    const c = await mongo();
+    if (id) await c.categories.updateOne({ _id: id }, { $set: { ...parsed.data, image } });
+    else await c.categories.insertOne({ _id: newId(), ...parsed.data, image });
   } catch (e) {
-    if (isUniqueError(e)) return { error: "Another collection already uses this URL slug" };
+    if (isDuplicateKey(e)) return { error: "Another collection already uses this URL slug" };
     throw e;
   }
   updateTag("catalog");
@@ -195,9 +198,11 @@ export async function saveCategory(_: FormState, form: FormData): Promise<FormSt
 export async function deleteCategory(_: FormState, form: FormData): Promise<FormState> {
   await requireAdmin();
   const id = str(form, "id");
-  const count = await db.product.count({ where: { categoryId: id } });
+  const c = await mongo();
+  const count = await c.products.countDocuments({ categoryId: id });
   if (count) return { error: `${count} product(s) use this as their main collection. Move or delete them first` };
-  await db.category.delete({ where: { id } });
+  await c.categories.deleteOne({ _id: id });
+  await c.products.updateMany({ collectionIds: id }, { $pull: { collectionIds: id } });
   updateTag("catalog");
   refresh();
   return { ok: "Collection deleted" };
@@ -243,8 +248,9 @@ export async function saveBanner(_: FormState, form: FormData): Promise<FormStat
   if (!desktopImage) return { error: "Add a desktop image (upload or URL)" };
 
   const data = { ...parsed.data, alt: parsed.data.alt || parsed.data.title, desktopImage, mobileImage };
-  if (id) await db.heroBanner.update({ where: { id }, data });
-  else await db.heroBanner.create({ data });
+  const c = await mongo();
+  if (id) await c.heroBanners.updateOne({ _id: id }, { $set: data });
+  else await c.heroBanners.insertOne({ _id: newId(), ...data, createdAt: new Date() });
   updateTag("banners");
   refresh();
   return { ok: id ? "Banner updated" : "Banner created" };
@@ -253,9 +259,8 @@ export async function saveBanner(_: FormState, form: FormData): Promise<FormStat
 export async function toggleBanner(form: FormData) {
   await requireAdmin();
   const id = str(form, "id");
-  const b = await db.heroBanner.findUnique({ where: { id }, select: { active: true } });
-  if (!b) return;
-  await db.heroBanner.update({ where: { id }, data: { active: !b.active } });
+  // pipeline update flips the flag atomically
+  await (await mongo()).heroBanners.updateOne({ _id: id }, [{ $set: { active: { $not: "$active" } } }]);
   updateTag("banners");
   refresh();
 }
@@ -265,20 +270,21 @@ export async function moveBanner(form: FormData) {
   await requireAdmin();
   const id = str(form, "id");
   const dir = str(form, "dir") === "up" ? -1 : 1;
-  const all = await db.heroBanner.findMany({ orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }], select: { id: true } });
+  const c = await mongo();
+  const all = (await c.heroBanners.find({}, { projection: { _id: 1 } }).sort({ sortOrder: 1, createdAt: 1 }).toArray()).map((b) => ({ id: b._id }));
   const i = all.findIndex((b) => b.id === id);
   const j = i + dir;
   if (i < 0 || j < 0 || j >= all.length) return;
   [all[i], all[j]] = [all[j], all[i]];
   // renumber everything so duplicate sortOrders can't make a swap a no-op
-  await db.$transaction(all.map((b, n) => db.heroBanner.update({ where: { id: b.id }, data: { sortOrder: n } })));
+  await c.heroBanners.bulkWrite(all.map((b, n) => ({ updateOne: { filter: { _id: b.id }, update: { $set: { sortOrder: n } } } })));
   updateTag("banners");
   refresh();
 }
 
 export async function deleteBanner(form: FormData) {
   await requireAdmin();
-  await db.heroBanner.delete({ where: { id: str(form, "id") } });
+  await (await mongo()).heroBanners.deleteOne({ _id: str(form, "id") });
   updateTag("banners");
   refresh();
 }
@@ -289,7 +295,7 @@ export async function updateOrderStatus(form: FormData) {
   await requireAdmin();
   const status = z.enum(OrderStatus).safeParse(str(form, "status"));
   if (!status.success) return;
-  await db.order.update({ where: { id: str(form, "id") }, data: { status: status.data } });
+  await (await mongo()).orders.updateOne({ _id: str(form, "id") }, { $set: { status: status.data } });
   refresh();
 }
 
@@ -306,7 +312,7 @@ export async function createReview(_: FormState, form: FormData): Promise<FormSt
   await requireAdmin();
   const parsed = reviewSchema.safeParse({ author: str(form, "author"), location: str(form, "location"), rating: str(form, "rating"), body: str(form, "body") });
   if (!parsed.success) return { error: firstIssue(parsed.error) };
-  await db.review.create({ data: parsed.data });
+  await (await mongo()).reviews.insertOne({ _id: newId(), ...parsed.data, createdAt: new Date() });
   updateTag("reviews");
   refresh();
   return { ok: "Review published" };
@@ -314,7 +320,7 @@ export async function createReview(_: FormState, form: FormData): Promise<FormSt
 
 export async function deleteReview(form: FormData) {
   await requireAdmin();
-  await db.review.delete({ where: { id: str(form, "id") } });
+  await (await mongo()).reviews.deleteOne({ _id: str(form, "id") });
   updateTag("reviews");
   refresh();
 }

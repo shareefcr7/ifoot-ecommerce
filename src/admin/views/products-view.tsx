@@ -2,14 +2,17 @@ import Image from "next/image";
 import Link from "next/link";
 import { Pencil, Plus } from "lucide-react";
 import { requireAdmin } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { quickUpdateProduct } from "@/backend/actions/admin";
 import { ConfirmDelete } from "@/admin/components/confirm-delete";
 
 export async function ProductsView({ searchParams }: PageProps<"/admin/products">) {
   await requireAdmin();
   const { saved } = await searchParams;
-  const products = await db.product.findMany({ orderBy: { createdAt: "desc" }, include: { category: { select: { name: true } } } });
+  const c = await mongo();
+  const [docs, cats] = await Promise.all([c.products.find().sort({ createdAt: -1 }).toArray(), c.categories.find({}, { projection: { name: 1 } }).toArray()]);
+  const names = new Map(cats.map((x) => [x._id, x.name]));
+  const products = docs.map((d) => ({ ...toEntity(d), category: { name: names.get(d.categoryId) ?? "—" } }));
 
   return (
     <div className="space-y-6">

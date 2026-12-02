@@ -1,9 +1,9 @@
 import "server-only";
 import { cacheLife, cacheTag } from "next/cache";
-import { db } from "@/backend/db/prisma";
-import type { Prisma } from "@/generated/prisma/client";
+import type { Filter, Sort } from "mongodb";
+import { mongo, toEntity, type Category, type Collections, type ProductDoc } from "@/backend/db/mongo";
 
-// Storefront reads are cached and invalidated by admin mutations via updateTag("catalog" | "reviews").
+// Storefront reads are cached and invalidated by admin mutations via updateTag("catalog" | "reviews" | "banners").
 
 export type ProductFilters = {
   q?: string;
@@ -16,106 +16,127 @@ export type ProductFilters = {
   sort?: "new" | "price-asc" | "price-desc" | "name";
 };
 
-const productSelect = {
-  id: true,
-  code: true,
-  slug: true,
-  name: true,
-  price: true,
-  compareAtPrice: true,
-  images: true,
-  sizes: true,
-  colours: true,
-  stock: true,
-  isNew: true,
-  bestSeller: true,
-  sample: true,
-  category: { select: { name: true, slug: true } },
-} satisfies Prisma.ProductSelect;
+const summaryFields = {
+  code: 1, slug: 1, name: 1, price: 1, compareAtPrice: 1, images: 1, sizes: 1, colours: 1, stock: 1, isNew: 1, bestSeller: 1, sample: 1, categoryId: 1,
+} as const;
 
-export type ProductSummary = Prisma.ProductGetPayload<{ select: typeof productSelect }>;
+type SummaryDoc = Pick<ProductDoc, "_id" | keyof typeof summaryFields>;
+export type ProductSummary = Omit<SummaryDoc, "_id" | "categoryId"> & { id: string; category: { name: string; slug: string } };
+
+/**
+ * Runs a cached storefront read. If MongoDB is unreachable (e.g. a build machine without network access to it),
+ * serves `fallback` with a one-minute lifetime instead of failing the build/page; real data replaces it on the next revalidation.
+ */
+async function read<T>(query: (c: Collections) => Promise<T>, fallback: T): Promise<T> {
+  try {
+    const result = await query(await mongo());
+    cacheLife("hours");
+    return result;
+  } catch (e) {
+    console.error(`[catalog] MongoDB unavailable, serving fallback: ${(e as Error).message}`);
+    cacheLife("minutes");
+    return fallback;
+  }
+}
+
+/** Attaches { name, slug } of each product's main collection (the old SQL join). */
+async function withCategory(c: Collections, docs: SummaryDoc[]): Promise<ProductSummary[]> {
+  const cats = await c.categories.find({ _id: { $in: [...new Set(docs.map((d) => d.categoryId))] } }, { projection: { name: 1, slug: 1 } }).toArray();
+  const byId = new Map(cats.map((x) => [x._id, { name: x.name, slug: x.slug }]));
+  return docs.map(({ _id, categoryId, ...p }) => ({ id: _id, ...p, category: byId.get(categoryId) ?? { name: "", slug: "" } }));
+}
+
+const escapeRegex = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 export async function getCategories() {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  const rows = await db.category.findMany({
-    where: { visible: true },
-    orderBy: { sortOrder: "asc" },
-    include: { _count: { select: { products: { where: { active: true } }, listed: { where: { active: true } } } } },
-  });
-  // count = main-collection products + products also listed here
-  return rows.map(({ _count, ...c }) => ({ ...c, _count: { products: _count.products + _count.listed } }));
+  return read(async (c) => {
+    const rows = await c.categories.find({ visible: true }).sort({ sortOrder: 1 }).toArray();
+    // count = active products whose main collection is this one, or that are also listed here
+    const counts = await Promise.all(rows.map((r) => c.products.countDocuments({ active: true, $or: [{ categoryId: r._id }, { collectionIds: r._id }] })));
+    return rows.map((r, i) => ({ ...toEntity(r), _count: { products: counts[i] } }));
+  }, [] as (Category & { _count: { products: number } })[]);
 }
 
 export async function getCategory(slug: string) {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  return db.category.findFirst({ where: { slug, visible: true } });
+  return read(async (c) => {
+    const doc = await c.categories.findOne({ slug, visible: true });
+    return doc && toEntity(doc);
+  }, null);
 }
 
 export async function getProducts(f: ProductFilters = {}, take?: number) {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  const where: Prisma.ProductWhereInput = {
-    active: true,
-    ...(f.category && { AND: [{ OR: [{ category: { slug: f.category } }, { collections: { some: { slug: f.category } } }] }] }),
-    ...(f.size && { sizes: { has: f.size } }),
-    ...(f.colour && { colours: { has: f.colour } }),
-    ...(f.flag === "new" && { isNew: true }),
-    ...(f.flag === "best" && { bestSeller: true }),
-    ...((f.min || f.max) && { price: { gte: f.min || undefined, lte: f.max || undefined } }),
-    ...(f.q && {
-      OR: [
-        { name: { contains: f.q, mode: "insensitive" } },
-        { code: { contains: f.q, mode: "insensitive" } },
-        { description: { contains: f.q, mode: "insensitive" } },
-        { category: { name: { contains: f.q, mode: "insensitive" } } },
-      ],
-    }),
-  };
-  const orderBy: Prisma.ProductOrderByWithRelationInput =
-    f.sort === "price-asc" ? { price: "asc" } : f.sort === "price-desc" ? { price: "desc" } : f.sort === "name" ? { name: "asc" } : { createdAt: "desc" };
-  return db.product.findMany({ where, orderBy, take, select: productSelect });
+  return read(async (c) => {
+    const and: Filter<ProductDoc>[] = [{ active: true }];
+    if (f.category) {
+      const cat = await c.categories.findOne({ slug: f.category }, { projection: { _id: 1 } });
+      if (!cat) return [];
+      and.push({ $or: [{ categoryId: cat._id }, { collectionIds: cat._id }] });
+    }
+    if (f.size) and.push({ sizes: f.size });
+    if (f.colour) and.push({ colours: f.colour });
+    if (f.flag === "new") and.push({ isNew: true });
+    if (f.flag === "best") and.push({ bestSeller: true });
+    if (f.min || f.max) and.push({ price: { ...(f.min && { $gte: f.min }), ...(f.max && { $lte: f.max }) } });
+    if (f.q) {
+      const rx = { $regex: escapeRegex(f.q), $options: "i" };
+      const catIds = (await c.categories.find({ name: rx }, { projection: { _id: 1 } }).toArray()).map((x) => x._id);
+      and.push({ $or: [{ name: rx }, { code: rx }, { description: rx }, { categoryId: { $in: catIds } }] });
+    }
+    const sort: Sort =
+      f.sort === "price-asc" ? { price: 1 } : f.sort === "price-desc" ? { price: -1 } : f.sort === "name" ? { name: 1 } : { createdAt: -1 };
+    const cursor = c.products.find({ $and: and }, { projection: summaryFields }).sort(sort);
+    if (take) cursor.limit(take);
+    return withCategory(c, (await cursor.toArray()) as SummaryDoc[]);
+  }, [] as ProductSummary[]);
 }
 
 export async function getFeaturedProducts() {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  return db.product.findMany({ where: { active: true, featured: true }, orderBy: { createdAt: "desc" }, take: 8, select: productSelect });
+  return read(async (c) => {
+    const docs = await c.products.find({ active: true, featured: true }, { projection: summaryFields }).sort({ createdAt: -1 }).limit(8).toArray();
+    return withCategory(c, docs as SummaryDoc[]);
+  }, [] as ProductSummary[]);
 }
 
 export async function getProduct(slug: string) {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  return db.product.findFirst({ where: { slug, active: true }, include: { category: true } });
+  return read(async (c) => {
+    const doc = await c.products.findOne({ slug, active: true });
+    if (!doc) return null;
+    const cat = await c.categories.findOne({ _id: doc.categoryId });
+    return { ...toEntity(doc), category: cat ? toEntity(cat) : { id: doc.categoryId, slug: "", name: "", description: "", image: "", sortOrder: 0, visible: false } };
+  }, null);
 }
 
 export async function getFacets() {
   "use cache";
-  cacheLife("hours");
   cacheTag("catalog");
-  const rows = await db.product.findMany({ where: { active: true }, select: { sizes: true, colours: true } });
-  return {
-    sizes: [...new Set(rows.flatMap((r) => r.sizes))].sort((a, b) => a - b),
-    colours: [...new Set(rows.flatMap((r) => r.colours))].sort(),
-  };
+  return read(
+    async (c) => {
+      const [sizes, colours] = await Promise.all([c.products.distinct("sizes", { active: true }), c.products.distinct("colours", { active: true })]);
+      return { sizes: (sizes as number[]).sort((a, b) => a - b), colours: (colours as string[]).sort() };
+    },
+    { sizes: [] as number[], colours: [] as string[] },
+  );
 }
 
 export async function getHeroBanners() {
   "use cache";
-  cacheLife("hours");
   cacheTag("banners");
-  return db.heroBanner.findMany({ where: { active: true }, orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] });
+  // empty → the hero shows its built-in slides
+  return read(async (c) => (await c.heroBanners.find({ active: true }).sort({ sortOrder: 1, createdAt: 1 }).toArray()).map(toEntity), []);
 }
 
 export async function getReviews() {
   "use cache";
-  cacheLife("hours");
   cacheTag("reviews");
-  return db.review.findMany({ orderBy: { createdAt: "desc" }, take: 6 });
+  return read(async (c) => (await c.reviews.find().sort({ createdAt: -1 }).limit(6).toArray()).map(toEntity), []);
 }

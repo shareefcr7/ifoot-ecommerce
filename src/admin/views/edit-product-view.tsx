@@ -1,16 +1,18 @@
 import { notFound } from "next/navigation";
 import { requireAdmin } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { ProductForm } from "@/admin/components/product-form";
 
 export async function EditProductView({ params }: PageProps<"/admin/products/[id]">) {
   await requireAdmin();
   const { id } = await params;
-  const [product, categories] = await Promise.all([
-    db.product.findUnique({ where: { id }, include: { collections: { select: { id: true } } } }),
-    db.category.findMany({ orderBy: { sortOrder: "asc" }, select: { id: true, name: true } }),
+  const c = await mongo();
+  const [doc, categories] = await Promise.all([
+    c.products.findOne({ _id: id }),
+    c.categories.find({}, { projection: { name: 1 } }).sort({ sortOrder: 1 }).toArray().then((r) => r.map(toEntity)),
   ]);
-  if (!product) notFound();
+  if (!doc) notFound();
+  const product = { ...toEntity(doc), collections: doc.collectionIds.map((cid) => ({ id: cid })) };
   return (
     <div className="space-y-6">
       <h1 className="display text-5xl">Edit product</h1>

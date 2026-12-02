@@ -1,12 +1,12 @@
 import { Star } from "lucide-react";
 import { requireAdmin } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { deleteReview } from "@/backend/actions/admin";
 import { ReviewForm } from "@/admin/components/review-form";
 
 export async function ReviewsView() {
   await requireAdmin();
-  const reviews = await db.review.findMany({ orderBy: { createdAt: "desc" } });
+  const reviews = (await (await mongo()).reviews.find().sort({ createdAt: -1 }).toArray()).map(toEntity);
   return (
     <div className="space-y-6">
       <h1 className="display text-5xl">Customer reviews</h1>

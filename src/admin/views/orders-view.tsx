@@ -1,8 +1,7 @@
 import Link from "next/link";
 import { requireAdmin } from "@/backend/auth/session";
 import { formatPrice } from "@/lib/config";
-import { db } from "@/backend/db/prisma";
-import { OrderStatus } from "@/generated/prisma/enums";
+import { mongo, OrderStatus, toEntity } from "@/backend/db/mongo";
 import { updateOrderStatus } from "@/backend/actions/admin";
 import { StatusBadge } from "@/admin/components/status-badge";
 
@@ -13,7 +12,7 @@ export async function OrdersView({ searchParams }: PageProps<"/admin/orders">) {
   await requireAdmin();
   const s = (await searchParams).status;
   const status = statuses.find((x) => x === s);
-  const orders = await db.order.findMany({ where: status ? { status } : {}, orderBy: { createdAt: "desc" }, take: 200, include: { items: true } });
+  const orders = (await (await mongo()).orders.find(status ? { status } : {}).sort({ createdAt: -1 }).limit(200).toArray()).map(toEntity);
 
   return (
     <div className="space-y-6">

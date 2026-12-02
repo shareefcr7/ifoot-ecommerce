@@ -2,25 +2,25 @@
 
 E-commerce site for iFoot (a unit of My Steps Industries, Faroke, Kozhikode). Customers browse the catalogue, pick size/colour/quantity, and check out through WhatsApp. Orders are saved to the database and managed in a protected admin dashboard.
 
-**Stack:** Next.js 16 (App Router, Cache Components) · React 19 · TypeScript · Tailwind CSS 4 · GSAP + ScrollTrigger · Prisma 7 + PostgreSQL · Zod · Lucide.
+**Stack:** Next.js 16 (App Router, Cache Components) · React 19 · TypeScript · Tailwind CSS 4 · GSAP + ScrollTrigger · MongoDB (official Node driver) · Zod · Lucide.
 
 ## Run locally
 
 ```bash
 npm install
 cp .env.example .env          # then fill in the values (see below)
-npx prisma migrate deploy     # create tables
-npm run db:seed               # categories, 4 sample listings, admin user
+npm run db:seed               # indexes, collections, 4 sample listings, admin user
 npm run dev                   # http://localhost:3000  ·  admin: /admin
 ```
 
-No PostgreSQL handy? `npx prisma dev -n ifoot --detach` starts a local one and prints its URL for `DATABASE_URL`.
+No MongoDB handy? `brew install mongodb-community && brew services start mongodb-community` runs one on `mongodb://localhost:27017`, or use a free MongoDB Atlas cluster. Collections and indexes are created automatically; there are no migrations.
 
 ## Environment
 
 | Variable | Purpose |
 | --- | --- |
-| `DATABASE_URL` | PostgreSQL connection string |
+| `MONGODB_URI` | MongoDB connection string, e.g. `mongodb://localhost:27017/ifoot_dev` or an Atlas `mongodb+srv://…` URI |
+| `MONGODB_DB_NAME` | Optional database name; overrides the one in the URI path (default `ifoot`) |
 | `SESSION_SECRET` | 32+ random characters, signs the admin session cookie |
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Admin account created or updated by `npm run db:seed` |
 | `NEXT_PUBLIC_SITE_URL` | Public URL, used for SEO, sitemap and Open Graph |
@@ -30,6 +30,10 @@ No PostgreSQL handy? `npx prisma dev -n ifoot --detach` starts a local one and p
 | `NEXT_PUBLIC_INSTAGRAM_URL` | Optional, adds Instagram to the footer |
 
 Brand facts and contact details live in one file: `src/lib/config.ts`.
+
+### Deploying on Vercel
+
+Set `MONGODB_URI` (Atlas) and the variables above in the Vercel project, and allow Vercel to reach the cluster in Atlas → Network Access. The connection is opened lazily and reused across warm invocations (`src/backend/db/mongo.ts`). If the build machine can't reach MongoDB, `next build` still succeeds: storefront pages are prerendered with empty data cached for one minute, and real data replaces it on the first revalidation after deploy. Run `npm run db:seed` once against the production database to create indexes and the admin user.
 
 ## How ordering works
 

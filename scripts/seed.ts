@@ -1,12 +1,16 @@
-import { PrismaPg } from "@prisma/adapter-pg";
+// Seeds collections, sample listings and the admin user. Idempotent: existing records are left as they are
+// (the admin password is reset to ADMIN_PASSWORD). Run: npm run db:seed
 import { randomBytes, scryptSync } from "node:crypto";
-import { PrismaClient } from "../src/generated/prisma/client";
+import { MongoClient } from "mongodb";
+import { collections, dbName, ensureIndexes, newId } from "../src/backend/db/schema";
 
 try {
   process.loadEnvFile();
 } catch {}
 
-const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+const uri = process.env.MONGODB_URI;
+if (!uri) throw new Error("MONGODB_URI is not set");
+const client = new MongoClient(uri);
 
 const categories = [
   { slug: "ladies-casual-shoes", name: "Ladies Casual Shoes", description: "Everyday comfort, crafted by hand.", image: "/images/products/mules-champagne-lace-001.webp" },
@@ -68,38 +72,56 @@ const samples = [
 ];
 
 async function main() {
-  for (const [i, c] of categories.entries()) {
-    await db.category.upsert({ where: { slug: c.slug }, update: {}, create: { ...c, sortOrder: i } });
+  const c = collections(client.db(dbName(uri!)));
+  await ensureIndexes(c);
+
+  for (const [i, { visible = true, ...cat }] of categories.entries()) {
+    await c.categories.updateOne({ slug: cat.slug }, { $setOnInsert: { _id: newId(), ...cat, visible, sortOrder: i } }, { upsert: true });
   }
 
-  for (const { category, ...p } of samples) {
-    const cat = await db.category.findUniqueOrThrow({ where: { slug: category } });
-    await db.product.upsert({
-      where: { code: p.code },
-      update: {},
-      create: {
-        ...p,
-        description: p.images[0].startsWith("/images/products/")
-          ? "Sample listing with an AI-generated concept image (not a photo of an actual iFoot product). Price, sizes and stock are placeholders until the real catalogue is entered."
-          : "Sample listing using iFoot product photography. Price, sizes and stock are placeholders until the real catalogue is entered.",
-        price: 999,
-        sizes: [36, 37, 38, 39, 40, 41],
-        stock: 10,
-        sample: true,
-        categoryId: cat.id,
+  for (const { category, featured = false, isNew = false, bestSeller = false, ...p } of samples) {
+    const cat = await c.categories.findOne({ slug: category });
+    if (!cat) throw new Error(`Missing category ${category}`);
+    const now = new Date();
+    await c.products.updateOne(
+      { code: p.code },
+      {
+        $setOnInsert: {
+          _id: newId(),
+          ...p,
+          description: p.images[0].startsWith("/images/products/")
+            ? "Sample listing with an AI-generated concept image (not a photo of an actual iFoot product). Price, sizes and stock are placeholders until the real catalogue is entered."
+            : "Sample listing using iFoot product photography. Price, sizes and stock are placeholders until the real catalogue is entered.",
+          material: "",
+          price: 999,
+          compareAtPrice: null,
+          sizes: [36, 37, 38, 39, 40, 41],
+          stock: 10,
+          featured,
+          isNew,
+          bestSeller,
+          active: true,
+          sample: true,
+          categoryId: cat._id,
+          collectionIds: [],
+          createdAt: now,
+          updatedAt: now,
+        },
       },
-    });
+      { upsert: true },
+    );
   }
 
-  const { ADMIN_EMAIL: email, ADMIN_PASSWORD: password } = process.env;
+  const { ADMIN_EMAIL, ADMIN_PASSWORD: password } = process.env;
+  const email = ADMIN_EMAIL?.toLowerCase(); // login lower-cases the typed email
   if (email && password) {
     const salt = randomBytes(16);
     const passwordHash = `${salt.toString("hex")}:${scryptSync(password, salt, 64).toString("hex")}`;
-    await db.admin.upsert({ where: { email }, update: { passwordHash }, create: { email, passwordHash } });
+    await c.admins.updateOne({ email }, { $set: { passwordHash }, $setOnInsert: { _id: newId() } }, { upsert: true });
     console.log(`Admin ready: ${email}`);
   } else {
     console.log("ADMIN_EMAIL / ADMIN_PASSWORD not set: no admin created");
   }
 }
 
-main().finally(() => db.$disconnect());
+main().finally(() => client.close());

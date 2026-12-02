@@ -1,13 +1,13 @@
 import { ArrowDown, ArrowUp, Eye, EyeOff } from "lucide-react";
 import { requireAdmin } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { deleteBanner, moveBanner, toggleBanner } from "@/backend/actions/admin";
 import { ConfirmDelete } from "@/admin/components/confirm-delete";
 import { BannerForm } from "@/admin/components/banner-form";
 
 export async function BannersView() {
   await requireAdmin();
-  const banners = await db.heroBanner.findMany({ orderBy: [{ sortOrder: "asc" }, { createdAt: "asc" }] });
+  const banners = (await (await mongo()).heroBanners.find().sort({ sortOrder: 1, createdAt: 1 }).toArray()).map(toEntity);
   const icon = "grid size-9 place-items-center border border-line hover:border-ink disabled:opacity-30";
 
   return (

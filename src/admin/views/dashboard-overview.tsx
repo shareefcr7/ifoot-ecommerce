@@ -2,22 +2,26 @@ import Link from "next/link";
 import { AlertTriangle, Plus } from "lucide-react";
 import { requireAdmin } from "@/backend/auth/session";
 import { formatPrice } from "@/lib/config";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { StatusBadge } from "@/admin/components/status-badge";
 
 export async function DashboardOverview() {
   await requireAdmin();
+  const c = await mongo();
   const [products, activeProducts, samples, pending, orders, revenue, lowStock, recent, collections, banners] = await Promise.all([
-    db.product.count(),
-    db.product.count({ where: { active: true } }),
-    db.product.count({ where: { sample: true } }),
-    db.order.count({ where: { status: "PENDING" } }),
-    db.order.count(),
-    db.order.aggregate({ _sum: { total: true }, where: { status: { in: ["CONFIRMED", "SHIPPED", "DELIVERED"] } } }),
-    db.product.findMany({ where: { active: true, stock: { lte: 5 } }, orderBy: { stock: "asc" }, take: 6, select: { id: true, name: true, code: true, stock: true } }),
-    db.order.findMany({ orderBy: { createdAt: "desc" }, take: 6, select: { id: true, number: true, customerName: true, total: true, status: true, createdAt: true } }),
-    db.category.count(),
-    db.heroBanner.count({ where: { active: true } }),
+    c.products.countDocuments(),
+    c.products.countDocuments({ active: true }),
+    c.products.countDocuments({ sample: true }),
+    c.orders.countDocuments({ status: "PENDING" }),
+    c.orders.countDocuments(),
+    c.orders
+      .aggregate<{ total: number }>([{ $match: { status: { $in: ["CONFIRMED", "SHIPPED", "DELIVERED"] } } }, { $group: { _id: null, total: { $sum: "$total" } } }])
+      .toArray()
+      .then((r) => ({ _sum: { total: r[0]?.total ?? 0 } })),
+    c.products.find({ active: true, stock: { $lte: 5 } }, { projection: { name: 1, code: 1, stock: 1 } }).sort({ stock: 1 }).limit(6).toArray().then((r) => r.map(toEntity)),
+    c.orders.find({}, { projection: { items: 0 } }).sort({ createdAt: -1 }).limit(6).toArray().then((r) => r.map(toEntity)),
+    c.categories.countDocuments(),
+    c.heroBanners.countDocuments({ active: true }),
   ]);
 
   const catalog = [

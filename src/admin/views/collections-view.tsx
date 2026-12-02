@@ -1,10 +1,14 @@
 import { requireAdmin } from "@/backend/auth/session";
-import { db } from "@/backend/db/prisma";
+import { mongo, toEntity } from "@/backend/db/mongo";
 import { CollectionForm } from "@/admin/components/collection-form";
 
 export async function CollectionsView() {
   await requireAdmin();
-  const categories = await db.category.findMany({ orderBy: { sortOrder: "asc" }, include: { _count: { select: { products: true, listed: true } } } });
+  const c = await mongo();
+  const docs = await c.categories.find().sort({ sortOrder: 1 }).toArray();
+  // products whose main collection is this one, or that are also listed in it
+  const counts = await Promise.all(docs.map((d) => c.products.countDocuments({ $or: [{ categoryId: d._id }, { collectionIds: d._id }] })));
+  const categories = docs.map((d, i) => ({ ...toEntity(d), count: counts[i] }));
   return (
     <div className="space-y-6">
       <h1 className="display text-5xl">Collections</h1>
@@ -16,7 +20,7 @@ export async function CollectionsView() {
       <section className="space-y-3">
         <h2 className="label">Existing</h2>
         {categories.map((c) => (
-          <CollectionForm key={`${c.id}-${c.name}-${c.image}-${c.sortOrder}-${c.visible}`} category={{ ...c, count: c._count.products + c._count.listed }} />
+          <CollectionForm key={`${c.id}-${c.name}-${c.image}-${c.sortOrder}-${c.visible}`} category={c} />
         ))}
       </section>
     </div>
